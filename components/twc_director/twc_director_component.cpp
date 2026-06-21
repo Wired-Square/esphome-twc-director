@@ -377,6 +377,23 @@ void TWCDirectorComponent::handle_auto_bind_(uint16_t address, twc_mode_t mode) 
         evse.enable_switch->set_parent(this, address);
       }
 
+      // Re-apply configured setpoints to the newly bound address. The on_boot
+      // number.set / restored states were originally applied against the slot's
+      // pre-bind address (0 when no static address is configured), so the core
+      // device for the real address would otherwise keep its built-in defaults
+      // (e.g. the 32A TWC_MAX_DEVICE_CURRENT_A cap).
+      if (evse.max_current && evse.max_current->has_state()) {
+        twc_core_set_max_current(&this->core_, address, evse.max_current->state);
+      }
+      if (evse.initial_current && evse.initial_current->has_state()) {
+        twc_core_set_desired_initial_current(&this->core_, address,
+                                             evse.initial_current->state);
+      }
+      if (evse.session_current && evse.session_current->has_state()) {
+        twc_core_set_desired_session_current(&this->core_, address,
+                                             evse.session_current->state);
+      }
+
       int slot = &evse - this->evse_entries_.data();
       ESP_LOGI(TAG, "Auto-bound slot %d → TWC 0x%04X (mode=%d)",
                slot, address, (int)mode);
@@ -575,7 +592,25 @@ void TWCDirectorComponent::update_evse_sensors_(EvseEntry &evse, uint32_t now) {
                          twc_device_get_serial_number(dev));
   
   // Vehicle
-  bool vehicle_connected = twc_device_get_vehicle_connected(dev);
+  // The internal vehicle_connected flag is derived purely from a complete VIN,
+  // which only Tesla vehicles broadcast. Report the vehicle as connected if we
+  // have a VIN, OR the EVSE is delivering current, OR the peripheral's charge
+  // state shows it is engaged with a vehicle -- including "plugged in but not
+  // charging" states (WAITING / NEGOTIATING). Only READY (idle/no vehicle),
+  // ERROR and UNKNOWN are treated as not-connected. This keeps non-Tesla EVs,
+  // which never send a VIN, reported correctly whether or not they are drawing.
+  bool engaged_by_status =
+      status_code == TWC_HB_WAITING ||
+      status_code == TWC_HB_NEGOTIATING ||
+      status_code == TWC_HB_CHARGING ||
+      status_code == TWC_HB_MAX_CHARGE ||
+      status_code == TWC_HB_ACK_INCREASE_CURRENT ||
+      status_code == TWC_HB_ACK_DECREASE_CURRENT ||
+      status_code == TWC_HB_CHARGE_STARTED ||
+      status_code == TWC_HB_SETTING_LIMIT ||
+      status_code == TWC_HB_ADJUSTMENT_COMPLETE;
+  bool vehicle_connected = twc_device_get_vehicle_connected(dev) ||
+                           contactor_closed || engaged_by_status;
   this->publish_binary_sensor_if_changed_(evse.vehicle_connected, vehicle_connected);
   
   const char *vin = twc_device_get_vehicle_vin(dev);
@@ -597,16 +632,27 @@ void TWCDirectorComponent::update_evse_sensors_(EvseEntry &evse, uint32_t now) {
   this->publish_sensor_(evse.meter_voltage_phase_c,
                        twc_device_get_phase_c_voltage_v(dev));
   
-  this->publish_sensor_(evse.meter_energy_total,
-                       twc_device_get_total_energy_kwh(dev), 0.001f);
-  this->publish_sensor_(evse.meter_energy_session,
-                       twc_device_get_session_energy_kwh(dev), 0.001f);
+  // Only publish energy once a real meter (EB) frame has been seen. Before that
+  // total_energy_kwh is just the 0 default; publishing it would look like a
+  // meter reset to consumers (e.g. HA Utility Meter), which then double-count
+  // when it jumps to the true lifetime total. Leaving the sensors unpublished
+  // keeps them "unavailable" until the first reading.
+  if (twc_device_meter_valid(dev)) {
+    this->publish_sensor_(evse.meter_energy_total,
+                         twc_device_get_total_energy_kwh(dev), 0.001f);
+    this->publish_sensor_(evse.meter_energy_session,
+                         twc_device_get_session_energy_kwh(dev), 0.001f);
+  }
   
   // Current allocation
   float initial_current_a = twc_core_get_current_available_a(core_dev);
   this->publish_sensor_(evse.available_current_sensor, initial_current_a);
 
   this->publish_sensor_(evse.session_current_sensor, session_amps);
+
+  // Session power = phase A voltage * session current (single-phase, watts)
+  this->publish_sensor_(evse.session_power_sensor,
+                        twc_device_get_phase_a_voltage_v(dev) * session_amps);
 }
 
 float TWCDirectorComponent::compute_session_amps_(const twc_device_t *dev) const {
@@ -975,6 +1021,7 @@ void TWCDirectorComponent::add_evse(
     sensor::Sensor *max_current_sensor,
     number::Number *session_current,
     sensor::Sensor *session_current_sensor,
+    sensor::Sensor *session_power_sensor,
     text_sensor::TextSensor *mode,
     text_sensor::TextSensor *status_text,
     text_sensor::TextSensor *status_log,
@@ -1011,6 +1058,7 @@ void TWCDirectorComponent::add_evse(
   entry.max_current_sensor = max_current_sensor;
   entry.session_current = session_current;
   entry.session_current_sensor = session_current_sensor;
+  entry.session_power_sensor = session_power_sensor;
 
   if (contactor) contactor->set_parent(this, address);
 
